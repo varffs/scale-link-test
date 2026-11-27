@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scale Link Test</title>
+<!-- THROWAWAY SPIKE: does the Tru-Test head talk to Chrome? Open in Chrome on Android over HTTPS. -->
+<style>
+  :root { --bg:#f6f5f1; --fg:#1d1d1b; --muted:#6b6b66; --ok:#1f7a3a; --bad:#b3261e; --btn:#1d1d1b; --btnfg:#fff; --panel:#fff; --line:#ddd; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151514; --fg:#eee; --muted:#9a9a94; --ok:#5fd07f; --bad:#ff8a80; --btn:#eee; --btnfg:#151514; --panel:#1f1f1d; --line:#333; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; font:17px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:22px; margin:0 0 4px; }
+  p { margin:6px 0 14px; color:var(--muted); }
+  button { display:block; width:100%; padding:18px; margin:10px 0; font-size:19px; font-weight:600; border:0; border-radius:12px; background:var(--btn); color:var(--btnfg); }
+  button:disabled { opacity:.35; }
+  #weight { font-size:64px; font-weight:700; text-align:center; padding:12px; margin:12px 0; background:var(--panel); border-radius:12px; min-height:100px; }
+  #support { font-size:15px; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  #log { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px; font:13px/1.35 ui-monospace, monospace; white-space:pre-wrap; word-break:break-all; max-height:45vh; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>Scale link test</h1>
+<p>Switch the weigh head on. Make sure it isn't connected to another phone or app. Tap a button, pick the head from the list, then weigh something (or press Record on the head).</p>
+<div id="support"></div>
+<button id="ble">1 · Connect (Bluetooth LE)</button>
+<button id="classic">2 · Connect (Classic Bluetooth / serial)</button>
+<div id="weight">—</div>
+<button id="copy">Copy log</button>
+<div id="log"></div>
+
+<script>
+const logEl = document.getElementById('log'), weightEl = document.getElementById('weight');
+const log = (m, cls) => { const d = document.createElement('div'); if (cls) d.className = cls; d.textContent = new Date().toLocaleTimeString() + '  ' + m; logEl.prepend(d); };
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(' ');
+const ascii = b => [...new Uint8Array(b)].map(x => x >= 32 && x < 127 ? String.fromCharCode(x) : '·').join('');
+
+// Pull the first plausible number out of any text the head sends and show it big.
+let textBuf = '';
+function showData(buf, source) {
+  log(`${source}  hex: ${hex(buf)}  |  ascii: "${ascii(buf)}"`);
+  textBuf = (textBuf + new TextDecoder().decode(buf)).slice(-200);
+  const m = textBuf.match(/(-?\d{1,4}(?:\.\d{1,2})?)\s*(kg|lb)?[^\d]*$/i);
+  if (m) weightEl.textContent = m[1] + (m[2] ? ' ' + m[2] : '');
+}
+
+// Support check
+const sup = [];
+sup.push(navigator.bluetooth ? '<span class="ok">Bluetooth LE: available</span>' : '<span class="bad">Bluetooth LE: not available in this browser</span>');
+sup.push(navigator.serial ? '<span class="ok">Serial: available</span>' : '<span class="bad">Serial: not available in this browser</span>');
+document.getElementById('support').innerHTML = sup.join(' · ') + `<br><span style="color:var(--muted)">${navigator.userAgent}</span>`;
+
+// Web Bluetooth only exposes services listed up front, so list every
+// serial-over-BLE / scale service UUID commonly used in kit like this.
+const SERVICES = [
+  0x181d,                                   // standard Weight Scale
+  0x180a, 0x180f, 0x1800, 0x1801,           // device info, battery, generic access/attribute
+  0xffe0, 0xfff0, 0xffb0, 0xfefb,           // HM-10 / generic vendor serial / Telit TIO
+  '6e400001-b5a3-f393-e0a9-e50e24dcca9e',   // Nordic UART
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',   // Microchip/ISSC transparent UART
+  '569a1101-b87f-490c-92cb-11ba5ea5167c',   // Laird virtual serial port
+  '2456e1b9-26e2-8f83-e744-f34f01e9d701',   // u-blox serial
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  'd973f2e0-b19e-11e2-9e96-0800200c9a66',   // TI/other serial variants
+];
+
+document.getElementById('ble').onclick = async () => {
+  if (!navigator.bluetooth) return log('Bluetooth LE not supported here. Use Chrome on Android.', 'bad');
+  try {
+    const dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    log(`Picked: "${dev.name || '(no name)'}"  id ${dev.id}`, 'ok');
+    dev.addEventListener('gattserverdisconnected', () => log('Disconnected', 'bad'));
+    const gatt = await dev.gatt.connect();
+    log('Connected (BLE)', 'ok');
+    const services = await gatt.getPrimaryServices().catch(e => { log('getPrimaryServices: ' + e.message, 'bad'); return []; });
+    if (!services.length) log('No known services visible. The head may use a service UUID not in the list, or not be BLE at all — try button 2.', 'bad');
+    for (const s of services) {
+      log(`SERVICE ${s.uuid}`);
+      const chars = await s.getCharacteristics().catch(() => []);
+      for (const c of chars) {
+        const p = c.properties, props = Object.keys(Object.getPrototypeOf(p)).filter(k => p[k]).join(',') || JSON.stringify(p);
+        log(`  CHAR ${c.uuid}  [${['read','write','writeWithoutResponse','notify','indicate'].filter(k => p[k]).join(',')}]`);
+        if (p.read) { try { const v = await c.readValue(); log(`    read → ${hex(v.buffer)}  "${ascii(v.buffer)}"`); } catch (e) { log('    read failed: ' + e.message); } }
+        if (p.notify || p.indicate) {
+          try { await c.startNotifications(); c.addEventListener('characteristicvaluechanged', ev => showData(ev.target.value.buffer, 'BLE ' + c.uuid.slice(4, 8))); log('    listening…', 'ok'); }
+          catch (e) { log('    notify failed: ' + e.message, 'bad'); }
+        }
+      }
+    }
+    log('Now weigh something / press Record on the head.');
+  } catch (e) { log('BLE error: ' + e.name + ' — ' + e.message, 'bad'); }
+};
+
+// Classic Bluetooth serial (SPP / RFCOMM) via Web Serial — newer Chrome on Android.
+document.getElementById('classic').onclick = async () => {
+  if (!navigator.serial) return log('Serial not supported in this browser/version.', 'bad');
+  try {
+    const port = await navigator.serial.requestPort({ allowedBluetoothServiceClassIds: ['00001101-0000-1000-8000-00805f9b34fb'] });
+    log('Picked serial port: ' + JSON.stringify(port.getInfo()), 'ok');
+    await port.open({ baudRate: 9600 });
+    log('Opened (Classic serial). Weigh something / press Record.', 'ok');
+    const reader = port.readable.getReader();
+    while (true) { const { value, done } = await reader.read(); if (done) break; if (value) showData(value.buffer, 'SERIAL'); }
+  } catch (e) { log('Serial error: ' + e.name + ' — ' + e.message, 'bad'); }
+};
+
+document.getElementById('copy').onclick = async () => {
+  const t = [...logEl.children].reverse().map(d => d.textContent).join('\n') + '\n\n' + navigator.userAgent;
+  try { await navigator.clipboard.writeText(t); log('Log copied — paste it back to Claude.', 'ok'); } catch { log('Copy failed — screenshot the log instead.', 'bad'); }
+};
+</script>
+</body>
+</html>
